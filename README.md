@@ -420,6 +420,10 @@ python -m compileall app mock_slack tests
 
 The tests cover configuration parsing, URI handling, Parquet access, risk logic, routing, Slack retry behavior, persistence, API flows, unknown-region aggregation, and replay behavior.
 
+## CI
+
+GitHub Actions runs a minimal CI workflow on pushes to `main` and pull requests targeting `main`. The workflow installs `requirements.txt` with Python 3.11, runs the test suite, compile-checks the Python modules, and validates that the Docker image builds.
+
 ## Future Improvements
 
 - Move from SQLite to Postgres for shared durable state and stronger concurrency behavior.
@@ -428,4 +432,4 @@ The tests cover configuration parsing, URI handling, Parquet access, risk logic,
 - Add database migrations.
 - Replace the support logging stub with an email or ticketing integration.
 - Add structured logging, metrics, tracing, and deployment-specific alerting.
-- Add CI and deployment automation in a later pass.
+- Add deployment automation in a later pass.
