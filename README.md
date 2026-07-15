@@ -1,45 +1,61 @@
-# Risk Alert Service
+# Account Risk Alert Service
 
-Monthly Account Risk Alerts is a synchronous FastAPI batch service. Given
-monthly account status data in Parquet, it finds eligible
-`At Risk` accounts for a target month, calculates how long each account has been
-continuously at risk, routes alerts to region-specific Slack channels, and
-persists run and delivery results in SQLite for replay safety.
+A FastAPI batch service that scans monthly account-health data, identifies high-value `At Risk` accounts, routes Slack alerts by region, and records outcomes for replay-safe operations.
+
+## Problem
+
+Enterprise teams often have important customer signals sitting in batch data: renewal dates, account health, ARR, ownership, and region. The operational ask sounds simple: "tell the right team when a valuable account is at risk." In practice, the system has to turn ambiguous business rules into repeatable behavior:
+
+- read from local or cloud object storage,
+- avoid alerting on stale duplicate rows,
+- calculate how long an account has continuously been at risk,
+- route only known regions to the correct Slack channel,
+- avoid sending duplicate alerts on replay,
+- preserve enough run history to debug failures.
+
+This project models that translation from loose requirements into a small, production-shaped service.
+
+## What The Service Does
+
+For a requested month, the service:
+
+1. Reads Parquet account status data from `file://`, `gs://`, or `s3://` URIs.
+2. Uses PyArrow dataset filters to scan the target month and relevant prior history.
+3. Deduplicates rows by `(account_id, month)`, keeping the latest `updated_at`.
+4. Selects accounts with exact `status == "At Risk"` and `arr >= ARR_THRESHOLD`.
+5. Computes continuous at-risk duration and risk start month.
+6. Routes alerts to region-specific Slack channels.
+7. Persists run and alert outcomes in SQLite for replay safety.
+8. Aggregates unknown-region accounts into one support notification stub.
+
+Synthetic CSV and Parquet fixtures live in `data/sample/`.
+
+## Why This Matters For Enterprise Deployments
+
+Forward-deployed systems usually sit between customer data, business policy, and operational workflows. This service demonstrates the kinds of engineering decisions that matter in that environment:
+
+- strict behavior for incomplete or unknown routing data,
+- idempotent alert outcomes for reruns and operator retries,
+- explicit separation between preview, dry-run, failed delivery, and sent states,
+- cloud URI support without embedding credentials in source paths,
+- clear migration path from local SQLite and synchronous execution to shared persistence and background workers.
+
+It is intentionally modest in scope, but shaped around the failure modes that show up when business automation touches customer-facing teams.
 
 ## Architecture
 
-The code is split by responsibility:
-
-- `app/storage.py`: resolves `file://`, `gs://`, and `s3://` URIs using PyArrow
-  filesystems. It also exposes an `open_uri` style helper.
-- `app/parquet_access.py`: performs filtered PyArrow dataset scans, selected
-  column reads, filtered alert-history reads, and duplicate row resolution.
-- `app/risk.py`: pure business logic for alert eligibility, continuous
-  `At Risk` duration, risk start month, and Slack message formatting.
-- `app/routing.py`: maps configured regions to Slack channels. There is no
-  default or fallback channel.
-- `app/slack.py`: sends JSON webhook payloads to Slack or the mock Slack server,
-  with retry behavior for `429` and `5xx` only.
-- `app/support.py`: structured logging stub for aggregated unknown-region
-  support notifications.
-- `app/db.py` and `app/repository.py`: SQLAlchemy models and persistence helpers
-  for `runs` and `alert_outcomes`.
-- `app/service.py`: synchronous run orchestration.
-- `app/main.py`: FastAPI endpoints.
-
 ```mermaid
 flowchart LR
-    API[FastAPI endpoints] --> Service[RunService]
+    Client[Client or operator] --> API[FastAPI endpoints]
+    API --> Service[RunService]
     Service --> Storage[URI storage resolver]
-    Service --> Parquet[PyArrow filtered scans]
+    Storage --> Parquet[PyArrow dataset scans]
     Parquet --> Risk[Risk business logic]
     Risk --> Routing[Region routing]
     Routing --> Slack[Slack delivery]
     Routing --> Support[Support notification stub]
     Service --> DB[(SQLite)]
 ```
-
-## Processing Sequence
 
 ```mermaid
 sequenceDiagram
@@ -77,7 +93,75 @@ sequenceDiagram
     API-->>Client: {"run_id": "..."}
 ```
 
-## Local Setup
+## Key Engineering Decisions
+
+- **FastAPI with synchronous orchestration:** `POST /runs` blocks until the batch completes. This keeps the local service easy to reason about while making the future background-worker boundary clear.
+- **PyArrow over pandas for reads:** target and history scans use PyArrow dataset filters and selected columns. Predicate pushdown is requested, with actual row-group skipping dependent on Parquet statistics/layout.
+- **Replay safety in SQLite:** `alert_outcomes` has a unique constraint on `(account_id, month, alert_type)`. A prior `sent` outcome causes later real runs to count `skipped_replay` and avoid another Slack send.
+- **Deduplication before business logic:** duplicate account-month rows are resolved by latest `updated_at`; null timestamps are older than real timestamps, and exact ties keep the first row seen.
+- **No fallback Slack channel:** missing, blank, null, or unrecognized regions fail with `unknown_region`. This avoids silently alerting the wrong team.
+- **Retry policy is selective:** Slack delivery retries only `429` and `5xx`, with exponential backoff and `Retry-After` handling.
+- **Synthetic sample data:** the checked-in CSV and Parquet contain synthetic account names, IDs, regions, ARR values, renewal dates, and `example.test` owner emails.
+
+## One-Command Demo
+
+Docker Compose starts the API, mock Slack server, mounted sample data, and a named SQLite volume without requiring secrets:
+
+```bash
+docker compose up --build
+```
+
+The API is exposed at `http://localhost:8000`; mock Slack is exposed at `http://localhost:9000`. In another terminal, check the API:
+
+```bash
+curl http://localhost:8000/health
+```
+
+Run a preview against the container-visible sample Parquet path:
+
+```bash
+curl -X POST http://localhost:8000/preview \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "source_uri": "file:///data/sample/monthly_account_status.parquet",
+    "month": "2026-01-01",
+    "dry_run": false
+  }'
+```
+
+Send real demo alerts to mock Slack:
+
+```bash
+curl -X POST http://localhost:8000/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "source_uri": "file:///data/sample/monthly_account_status.parquet",
+    "month": "2026-01-01",
+    "dry_run": false
+  }'
+```
+
+Inspect captured mock Slack requests:
+
+```bash
+curl "http://localhost:9000/logs?limit=20"
+```
+
+Shut the stack down:
+
+```bash
+docker compose down
+```
+
+To also remove the named SQLite volume used by the demo:
+
+```bash
+docker compose down -v
+```
+
+Demo limitations: processing is synchronous, SQLite is local to the Compose volume, and mock Slack is a local stand-in rather than an external Slack dependency.
+
+## Quickstart
 
 Use Python 3.11.
 
@@ -86,67 +170,6 @@ python3.11 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 ```
-
-After activation, `python` should resolve to the virtual environment. In shells
-where it does not, use `.venv/bin/python` explicitly.
-
-Run tests:
-
-```bash
-python -m pytest
-# fallback:
-.venv/bin/python -m pytest
-```
-
-Compile-check Python modules:
-
-```bash
-python -m compileall app mock_slack tests
-# fallback:
-.venv/bin/python -m compileall app mock_slack tests
-```
-
-## Configuration
-
-Configuration is environment-variable based.
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `ARR_THRESHOLD` | `50000` | Minimum ARR for an `At Risk` account to alert. Null ARR is treated as zero. |
-| `DETAILS_BASE_URL` | `https://app.yourcompany.com/accounts` | Base URL used in Slack details links. |
-| `REGION_CHANNEL_MAP` | `{"regions":{"AMER":"amer-risk-alerts","EMEA":"emea-risk-alerts","APAC":"apac-risk-alerts"}}` | Region-to-channel map. Must use the nested `regions` shape. |
-| `SLACK_WEBHOOK_BASE_URL` | unset | Base URL mode, used as `{SLACK_WEBHOOK_BASE_URL}/{channel}`. Takes precedence over `SLACK_WEBHOOK_URL`. |
-| `SLACK_WEBHOOK_URL` | unset | Single webhook URL mode. |
-| `DATABASE_URL` | `sqlite:///./risk_alerts.db` | SQLAlchemy database URL. SQLite is the default local persistence layer. |
-| `SLACK_TIMEOUT_SECONDS` | `5.0` | Request timeout for Slack delivery. |
-| `SLACK_MAX_RETRIES` | `3` | Number of retries after the first Slack attempt. |
-| `SLACK_BACKOFF_SECONDS` | `0.5` | Initial exponential-backoff delay. |
-| `SLACK_MAX_BACKOFF_SECONDS` | `10.0` | Maximum exponential-backoff delay. This does not shorten Slack `Retry-After`. |
-| `SUPPORT_NOTIFICATION_DESTINATION` | `support@example.test` | Destination included in unknown-region support notifications. |
-
-The default `$50k` ARR threshold is a reasonable default that suppresses alerts
-for relatively small accounts while keeping the threshold configurable.
-
-There is no default Slack channel. Missing, null, blank, or unrecognized regions
-are recorded as failed outcomes with reason `unknown_region`.
-
-Example region config:
-
-```bash
-export REGION_CHANNEL_MAP='{"regions":{"AMER":"amer-risk-alerts","EMEA":"emea-risk-alerts","APAC":"apac-risk-alerts"}}'
-```
-
-The app reads process environment variables directly and does not automatically
-load `.env` files. To use the checked-in template locally:
-
-```bash
-cp .env.example .env
-set -a
-source .env
-set +a
-```
-
-## Running Locally
 
 Start the mock Slack server:
 
@@ -166,22 +189,21 @@ export DATABASE_URL=sqlite:///./risk_alerts.db
 uvicorn app.main:app --reload --port 8000
 ```
 
-Example `file://` source URI:
+Build a local `file://` URI for the sample Parquet:
 
 ```bash
 python -c 'from pathlib import Path; print(Path("data/sample/monthly_account_status.parquet").resolve().as_uri())'
 ```
 
-## API Examples
+## Example Workflow
 
-Health:
+Health check:
 
 ```bash
 curl http://localhost:8000/health
 ```
 
-Preview, which computes alerts without sending Slack or creating canonical
-alert outcomes:
+Preview alerts without sending Slack or creating canonical alert outcomes:
 
 ```bash
 curl -X POST http://localhost:8000/preview \
@@ -193,63 +215,7 @@ curl -X POST http://localhost:8000/preview \
   }'
 ```
 
-Example response:
-
-```json
-{
-  "month": "2026-01-01",
-  "alerts": [
-    {
-      "account_id": "synthetic-acct-1001",
-      "account_name": "Synthetic Northstar Account",
-      "account_region": "AMER",
-      "month": "2026-01-01",
-      "arr": 125000,
-      "renewal_date": "2026-07-01",
-      "account_owner": "owner.northstar@example.test",
-      "duration_months": 3,
-      "risk_start_month": "2025-11-01",
-      "message": "🚩 At Risk: Synthetic Northstar Account (synthetic-acct-1001)\nRegion: AMER\nAt Risk for: 3 months (since 2025-11-01)\nARR: 125000\nRenewal date: 2026-07-01\nOwner: owner.northstar@example.test\nDetails URL: https://app.yourcompany.com/accounts/synthetic-acct-1001",
-      "routing": {
-        "success": true,
-        "channel": "amer-risk-alerts",
-        "status": "routed",
-        "reason": null,
-        "raw_region": "AMER"
-      }
-    }
-  ],
-  "routing_failures": [
-    {
-      "account_id": "synthetic-acct-1004",
-      "account_name": "Synthetic Delta Vale Account",
-      "account_region": "LATAM",
-      "month": "2026-01-01",
-      "arr": 88000,
-      "renewal_date": null,
-      "account_owner": "owner.deltavale@example.test",
-      "duration_months": 2,
-      "risk_start_month": "2025-12-01",
-      "message": "🚩 At Risk: Synthetic Delta Vale Account (synthetic-acct-1004)\nRegion: LATAM\nAt Risk for: 2 months (since 2025-12-01)\nARR: 88000\nRenewal date: Unknown\nOwner: owner.deltavale@example.test\nDetails URL: https://app.yourcompany.com/accounts/synthetic-acct-1004",
-      "routing": {
-        "success": false,
-        "channel": null,
-        "status": "failed",
-        "reason": "unknown_region",
-        "raw_region": "LATAM"
-      }
-    }
-  ],
-  "counts": {
-    "rows_scanned": 12,
-    "duplicate_rows": 2,
-    "eligible_alerts": 4,
-    "routing_failures": 2
-  }
-}
-```
-
-Run synchronously:
+Run the batch synchronously:
 
 ```bash
 curl -X POST http://localhost:8000/runs \
@@ -261,21 +227,13 @@ curl -X POST http://localhost:8000/runs \
   }'
 ```
 
-Example response:
-
-```json
-{
-  "run_id": "9b61b7e6-62f7-4c6b-a6db-6ecf8e74fbc5"
-}
-```
-
-Fetch run results:
+Fetch results:
 
 ```bash
 curl http://localhost:8000/runs/{run_id}
 ```
 
-Example response:
+Representative run response:
 
 ```json
 {
@@ -284,8 +242,6 @@ Example response:
   "source_uri": "file:///absolute/path/data/sample/monthly_account_status.parquet",
   "month": "2026-01-01",
   "dry_run": false,
-  "started_at": "2026-07-01T14:05:31.123456",
-  "completed_at": "2026-07-01T14:05:32.234567",
   "counts": {
     "rows_scanned": 12,
     "duplicate_rows": 2,
@@ -319,129 +275,32 @@ Example response:
 }
 ```
 
-## Cloud Storage
+## Reliability And Failure Handling
 
-`file://`, `gs://`, and `s3://` are resolved through PyArrow filesystem objects.
+- Runs can finish with status `succeeded` even when individual deliveries fail; `failed_deliveries` captures unknown regions and Slack send failures.
+- Fatal run-level errors, such as unreadable input or invalid schema, mark the run `failed`.
+- Failed Slack outcomes can be retried by a later run.
+- Preview and dry-run flows do not create canonical sent outcomes, so they do not suppress later real runs.
+- Unknown-region alerts are persisted as failed outcomes and summarized through `SupportNotifier`, currently implemented as a structured logging stub.
 
-For `gs://`, authentication uses Google Application Default Credentials:
+Risk duration is strict: duration starts at the target month and walks backward one calendar month at a time for the same account. Missing months or any status other than exact `At Risk` stop the streak.
 
-- Locally, set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json`
-  or run with user ADC from `gcloud auth application-default login`.
-- In Cloud Run or GKE, use Workload Identity or the platform service account.
-- Do not embed credentials in the image or source URI.
+## Scale And Production Considerations
 
-For `s3://`, PyArrow's S3 filesystem uses normal AWS credential resolution,
-including environment variables, shared config files, instance profiles, and IAM
-roles.
+The service is deliberately scoped as a portfolio implementation, not a complete production platform.
 
-## Parquet Access And Scale Awareness
+- **Storage:** `file://`, `gs://`, and `s3://` are resolved through PyArrow filesystems. GCS uses Google Application Default Credentials; S3 uses normal AWS credential resolution.
+- **Parquet scale:** PyArrow filters avoid loading the full file into pandas, but physical skipping depends on the Parquet file's row groups and statistics.
+- **Persistence:** SQLite is portable and enough for a single-node service with uniqueness constraints. Multi-instance deployments would move to Postgres.
+- **Concurrency:** sequential replays are safe. Concurrent workers would need an atomic claim/reservation step before Slack delivery.
+- **Execution model:** long-running production batches would typically run in a background worker and return a `run_id` immediately.
+- **Operations:** production hardening would add migrations, structured logs, metrics, tracing, alerting, and secret management.
 
-The service uses PyArrow dataset filters instead of loading the full Parquet file
-into pandas. It performs:
-
-- a target-month scan filtered by `month == target_month`,
-- selected-column reads for fields needed by downstream logic,
-- a prior-history scan filtered to eligible-alert `account_id` values and
-  `month < target_month`,
-- record-batch iteration before converting only filtered rows to Python records.
-
-Predicate pushdown is requested through PyArrow filters, but physical row-group
-skipping depends on the Parquet file's statistics and layout. The `rows_scanned`
-count reports filtered rows returned by the target scan plus the filtered rows
-returned by the prior-history scan.
-
-## Deduplication vs Replay Safety
-
-Row deduplication and replay safety are separate concerns:
-
-- Row deduplication happens while processing Parquet records. Rows are grouped by
-  `(account_id, month)`, the latest `updated_at` wins, null `updated_at` is older
-  than any real timestamp, and exact timestamp ties keep the first row seen.
-- Replay safety is persisted in SQLite. The `alert_outcomes` table has a unique
-  constraint on `(account_id, month, alert_type)`. If a successful `sent` outcome
-  already exists, a later run counts that account as `skipped_replay` and does
-  not send Slack again.
-
-Failed Slack outcomes may be retried on a later run. Preview and dry-run results
-do not create canonical sent outcomes and therefore do not suppress later real
-runs.
-
-Concurrency limitation: the unique constraint prevents duplicate canonical
-outcome rows, and sequential replays are safe. The current check-then-send flow
-assumes one active worker or run at a time; production concurrent workers would
-use Postgres and atomically claim or reserve an alert before sending Slack.
-
-## Risk Duration
-
-Eligible alerts require exact `status == "At Risk"` and `arr >= ARR_THRESHOLD`.
-Duration starts with the target month and walks backward one calendar month at a
-time for the same account. The streak stops when a previous month is missing or
-when the status is not exactly `At Risk`. A `Healthy` month resets the streak.
-
-Example:
-
-```text
-2025-10 At Risk
-2025-11 At Risk
-2025-12 Healthy
-2026-01 At Risk
-```
-
-For January 2026, `duration_months` is `1` and `risk_start_month` is
-`2026-01-01`.
-
-## Unknown Regions
-
-Unknown-region eligible alerts are not sent to Slack. The service persists a failed
-outcome with reason `unknown_region` for real runs and sends one aggregated
-support notification per run containing all unknown-region accounts.
-
-The support notifier is currently a structured logging stub. In production, this
-would be replaced with SES, SendGrid, or another email provider.
-
-## Run Counts
-
-- `rows_scanned`: filtered rows returned by the target-month scan plus filtered
-  rows returned by the prior-history scan.
-- `duplicate_rows`: extra duplicate rows removed across both scans.
-- `eligible_alerts`: eligible alerts with exact `At Risk` status and ARR at or above
-  the threshold.
-- `alerts_sent`: successful Slack deliveries in this run.
-- `skipped_replay`: eligible alerts skipped because a prior canonical sent outcome
-  already exists.
-- `failed_deliveries`: unknown-region failures plus Slack delivery failures.
-
-Runs can have failed deliveries and still finish with status `succeeded`. Status
-`failed` is reserved for fatal run-level failures such as unreadable input,
-invalid schema, or unexpected processing errors.
-
-## Why POST /runs Is Synchronous
-
-`POST /runs` blocks until processing is complete. The service keeps orchestration
-synchronous and returns the `run_id` only after finalization.
-
-In production, the endpoint would likely enqueue a request, immediately return a
-`run_id`, and let a background worker process the batch while `GET /runs/{run_id}`
-reports progress and results.
-
-## Persistence
-
-SQLite is appropriate for this single-node service because it is simple,
-portable, and enough to enforce uniqueness constraints and replay safety.
-SQLite is not ideal for multi-instance API deployments, concurrent workers,
-large operational histories, or high write volume. Postgres would replace it
-when the service needs shared durable state, stronger concurrency behavior,
-migrations, and operational observability.
-
-## Docker
-
-Build the image:
+Docker Compose is the recommended local demo path. Docker is also available for single-container packaging:
 
 ```bash
 docker build -t risk-alert-service .
 ```
-
-Run the API:
 
 ```bash
 docker run --rm -p 8000:8000 \
@@ -450,7 +309,7 @@ docker run --rm -p 8000:8000 \
   risk-alert-service
 ```
 
-Mount local Parquet data if using a `file://` URI inside the container:
+Mount local sample data inside the container:
 
 ```bash
 docker run --rm -p 8000:8000 \
@@ -459,20 +318,124 @@ docker run --rm -p 8000:8000 \
   risk-alert-service
 ```
 
-The in-container URI would then look like:
+In-container sample URI:
 
 ```text
 file:///data/sample/monthly_account_status.parquet
 ```
 
-## Production Evolution
+## API Reference
 
-Reasonable production next steps:
+`GET /health`
 
-- Postgres for shared durable state and concurrent workers.
-- Background jobs for long-running batches with immediate `run_id` response.
-- Structured logging, metrics, tracing, and alerting.
-- Per-customer configuration for routing, thresholds, and storage locations.
-- Secret management through cloud secret stores or workload identity.
+Returns service health.
 
-These are documented as future production hardening steps.
+`POST /preview`
+
+Computes eligible alerts and routing failures without sending Slack messages or creating canonical alert outcomes.
+
+`POST /runs`
+
+Runs the full batch synchronously and returns a `run_id` after completion.
+
+`GET /runs/{run_id}`
+
+Returns persisted run status, counts, sample alerts, and sample errors.
+
+Request body for `/preview` and `/runs`:
+
+```json
+{
+  "source_uri": "file:///absolute/path/data/sample/monthly_account_status.parquet",
+  "month": "2026-01-01",
+  "dry_run": false
+}
+```
+
+## Configuration
+
+Configuration is environment-variable based. The app reads process environment variables directly and does not automatically load `.env` files.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ARR_THRESHOLD` | `50000` | Minimum ARR for an `At Risk` account to alert. Null ARR is treated as zero. |
+| `DETAILS_BASE_URL` | `https://app.yourcompany.com/accounts` | Base URL used in Slack details links. |
+| `REGION_CHANNEL_MAP` | `{"regions":{"AMER":"amer-risk-alerts","EMEA":"emea-risk-alerts","APAC":"apac-risk-alerts"}}` | Region-to-channel map. Must use the nested `regions` shape. |
+| `SLACK_WEBHOOK_BASE_URL` | unset | Base URL mode, used as `{SLACK_WEBHOOK_BASE_URL}/{channel}`. Takes precedence over `SLACK_WEBHOOK_URL`. |
+| `SLACK_WEBHOOK_URL` | unset | Single webhook URL mode. |
+| `DATABASE_URL` | `sqlite:///./risk_alerts.db` | SQLAlchemy database URL. SQLite is the default local persistence layer. |
+| `SLACK_TIMEOUT_SECONDS` | `5.0` | Request timeout for Slack delivery. |
+| `SLACK_MAX_RETRIES` | `3` | Number of retries after the first Slack attempt. |
+| `SLACK_BACKOFF_SECONDS` | `0.5` | Initial exponential-backoff delay. |
+| `SLACK_MAX_BACKOFF_SECONDS` | `10.0` | Maximum exponential-backoff delay. This does not shorten Slack `Retry-After`. |
+| `SUPPORT_NOTIFICATION_DESTINATION` | `support@example.test` | Destination included in unknown-region support notifications. |
+
+Example region config:
+
+```bash
+export REGION_CHANNEL_MAP='{"regions":{"AMER":"amer-risk-alerts","EMEA":"emea-risk-alerts","APAC":"apac-risk-alerts"}}'
+```
+
+To use the checked-in template locally:
+
+```bash
+cp .env.example .env
+set -a
+source .env
+set +a
+```
+
+## Repository Structure
+
+- `app/main.py`: FastAPI endpoints.
+- `app/service.py`: synchronous run orchestration.
+- `app/parquet_access.py`: filtered PyArrow reads and duplicate resolution.
+- `app/risk.py`: eligibility, duration, and Slack message formatting.
+- `app/routing.py`: region-to-channel routing.
+- `app/slack.py`: Slack webhook delivery and retry behavior.
+- `app/support.py`: unknown-region support notification stub.
+- `app/db.py` and `app/repository.py`: SQLAlchemy models and persistence helpers.
+- `app/storage.py`: `file://`, `gs://`, and `s3://` URI resolution.
+- `mock_slack/`: local Slack webhook stand-in.
+- `data/sample/`: synthetic CSV and Parquet sample datasets.
+- `tests/`: unit and API tests.
+
+## Testing
+
+Run tests:
+
+```bash
+python -m pytest
+# fallback:
+.venv/bin/python -m pytest
+```
+
+Compile-check Python modules:
+
+```bash
+python -m compileall app mock_slack tests
+# fallback:
+.venv/bin/python -m compileall app mock_slack tests
+```
+
+Run Ruff checks:
+
+```bash
+ruff check app mock_slack tests
+```
+
+The tests cover configuration parsing, URI handling, Parquet access, risk logic, routing, Slack retry behavior, persistence, API flows, unknown-region aggregation, and replay behavior.
+
+## CI
+
+GitHub Actions runs a minimal CI workflow on pushes to `main` and pull requests targeting `main`. The workflow installs `requirements-dev.txt` with Python 3.11, runs Ruff checks, runs the test suite, compile-checks the Python modules, and validates that the Docker image builds.
+
+## Future Improvements
+
+- Move from SQLite to Postgres for shared durable state and stronger concurrency behavior.
+- Add an atomic alert-claim step before Slack delivery for concurrent workers.
+- Move long-running runs to a background job queue.
+- Add database migrations.
+- Replace the support logging stub with an email or ticketing integration.
+- Add structured logging, metrics, tracing, and deployment-specific alerting.
+- Add deployment automation in a later pass.
