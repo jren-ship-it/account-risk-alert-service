@@ -103,6 +103,64 @@ sequenceDiagram
 - **Retry policy is selective:** Slack delivery retries only `429` and `5xx`, with exponential backoff and `Retry-After` handling.
 - **Synthetic sample data:** the checked-in CSV and Parquet contain synthetic account names, IDs, regions, ARR values, renewal dates, and `example.test` owner emails.
 
+## One-Command Demo
+
+Docker Compose starts the API, mock Slack server, mounted sample data, and a named SQLite volume without requiring secrets:
+
+```bash
+docker compose up --build
+```
+
+The API is exposed at `http://localhost:8000`; mock Slack is exposed at `http://localhost:9000`. In another terminal, check the API:
+
+```bash
+curl http://localhost:8000/health
+```
+
+Run a preview against the container-visible sample Parquet path:
+
+```bash
+curl -X POST http://localhost:8000/preview \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "source_uri": "file:///data/sample/monthly_account_status.parquet",
+    "month": "2026-01-01",
+    "dry_run": false
+  }'
+```
+
+Send real demo alerts to mock Slack:
+
+```bash
+curl -X POST http://localhost:8000/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "source_uri": "file:///data/sample/monthly_account_status.parquet",
+    "month": "2026-01-01",
+    "dry_run": false
+  }'
+```
+
+Inspect captured mock Slack requests:
+
+```bash
+curl "http://localhost:9000/logs?limit=20"
+```
+
+Shut the stack down:
+
+```bash
+docker compose down
+```
+
+To also remove the named SQLite volume used by the demo:
+
+```bash
+docker compose down -v
+```
+
+Demo limitations: processing is synchronous, SQLite is local to the Compose volume, and mock Slack is a local stand-in rather than an external Slack dependency.
+
 ## Quickstart
 
 Use Python 3.11.
@@ -238,7 +296,7 @@ The service is deliberately scoped as a portfolio implementation, not a complete
 - **Execution model:** long-running production batches would typically run in a background worker and return a `run_id` immediately.
 - **Operations:** production hardening would add migrations, structured logs, metrics, tracing, alerting, and secret management.
 
-Docker is available for local packaging:
+Docker Compose is the recommended local demo path. Docker is also available for single-container packaging:
 
 ```bash
 docker build -t risk-alert-service .
