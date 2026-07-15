@@ -1,0 +1,13 @@
+account_id,account_name,account_region,month,status,renewal_date,account_owner,arr,updated_at
+synthetic-acct-1001,Synthetic Northstar Account,AMER,2026-01-01,At Risk,2026-07-01,owner.northstar@example.test,125000,2026-01-03T09:00:00
+synthetic-acct-1001,Synthetic Northstar Account,AMER,2025-12-01,At Risk,2026-07-01,owner.northstar@example.test,125000,2025-12-03T09:00:00
+synthetic-acct-1001,Synthetic Northstar Account,AMER,2025-11-01,At Risk,2026-07-01,owner.northstar@example.test,125000,2025-11-03T09:00:00
+synthetic-acct-1002,Synthetic Blue Harbor Account,EMEA,2026-01-01,Healthy,2026-08-15,owner.blueharbor@example.test,98000,2026-01-02T08:00:00
+synthetic-acct-1002,Synthetic Blue Harbor Account,EMEA,2026-01-01,At Risk,2026-08-15,owner.blueharbor@example.test,98000,2026-01-04T08:00:00
+synthetic-acct-1002,Synthetic Blue Harbor Account,EMEA,2025-12-01,Healthy,2026-08-15,owner.blueharbor@example.test,98000,2025-12-02T08:00:00
+synthetic-acct-1003,Synthetic Cedar Ridge Account,APAC,2026-01-01,At Risk,2026-04-30,owner.cedarridge@example.test,47000,2026-01-03T10:30:00
+synthetic-acct-1004,Synthetic Delta Vale Account,LATAM,2026-01-01,At Risk,,owner.deltavale@example.test,88000,2026-01-05T11:15:00
+synthetic-acct-1004,Synthetic Delta Vale Account,LATAM,2025-12-01,At Risk,,owner.deltavale@example.test,88000,2025-12-02T11:15:00
+synthetic-acct-1004,Synthetic Delta Vale Account,LATAM,2025-12-01,Healthy,,owner.deltavale@example.test,88000,2025-12-01T11:15:00
+synthetic-acct-1005,Synthetic Evergreen Account,,2026-01-01,At Risk,2026-09-01,owner.evergreen@example.test,76000,2026-01-06T14:45:00
+synthetic-acct-1006,Synthetic Fable Point Account,APAC,2026-01-01,Churned,2026-03-01,owner.fablepoint@example.test,132000,2026-01-02T16:00:00
