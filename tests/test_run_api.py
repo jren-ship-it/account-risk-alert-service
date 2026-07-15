@@ -4,7 +4,6 @@ from datetime import date, datetime
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-import pytest
 from fastapi.testclient import TestClient
 
 from app.config import load_settings

@@ -418,11 +418,17 @@ python -m compileall app mock_slack tests
 .venv/bin/python -m compileall app mock_slack tests
 ```
 
+Run Ruff checks:
+
+```bash
+ruff check app mock_slack tests
+```
+
 The tests cover configuration parsing, URI handling, Parquet access, risk logic, routing, Slack retry behavior, persistence, API flows, unknown-region aggregation, and replay behavior.
 
 ## CI
 
-GitHub Actions runs a minimal CI workflow on pushes to `main` and pull requests targeting `main`. The workflow installs `requirements.txt` with Python 3.11, runs the test suite, compile-checks the Python modules, and validates that the Docker image builds.
+GitHub Actions runs a minimal CI workflow on pushes to `main` and pull requests targeting `main`. The workflow installs `requirements-dev.txt` with Python 3.11, runs Ruff checks, runs the test suite, compile-checks the Python modules, and validates that the Docker image builds.
 
 ## Future Improvements
 
